@@ -298,12 +298,18 @@ const getMoveDirectionForEdge = (
   }
 }
 
-const getBoardEdgeStatus = (
+type BoardEdgeAssessment = {
+  status: ComponentBoardEdgeStatus
+  /** False when no single cardinal move is known to clear the board edge. */
+  hasCardinalClearingMove: boolean
+}
+
+const getBoardEdgeAssessment = (
   bounds: Bounds | null,
   boardBounds: Bounds | null,
   componentName: string,
   boardOutline: readonly PcbPoint[] | null = null,
-): ComponentBoardEdgeStatus | null => {
+): BoardEdgeAssessment | null => {
   if (!bounds || !boardBounds) return null
 
   if (boardOutline && !isBoundsInsidePolygon(bounds, boardOutline)) {
@@ -337,12 +343,24 @@ const getBoardEdgeStatus = (
   if (!selected) return null
 
   return {
-    component_name: componentName,
-    edge: selected.edge,
-    status: selected.clearance < 0 ? "outside" : "inside",
-    distance: Math.abs(selected.clearance),
+    status: {
+      component_name: componentName,
+      edge: selected.edge,
+      status: selected.clearance < 0 ? "outside" : "inside",
+      distance: Math.abs(selected.clearance),
+    },
+    hasCardinalClearingMove: true,
   }
 }
+
+const getBoardEdgeStatus = (
+  bounds: Bounds | null,
+  boardBounds: Bounds | null,
+  componentName: string,
+  boardOutline: readonly PcbPoint[] | null = null,
+): ComponentBoardEdgeStatus | null =>
+  getBoardEdgeAssessment(bounds, boardBounds, componentName, boardOutline)
+    ?.status ?? null
 
 const formatBoardEdgeStatus = (status: ComponentBoardEdgeStatus): string =>
   `${fmtMm(status.distance)} ${status.status} ${status.edge} edge`
@@ -1207,7 +1225,7 @@ const getLargestEmptySpaceFromPoint = (
     return null
   }
 
-  const seedEpsilon = boardOutline ? GEOMETRY_EPSILON / 2 : GEOMETRY_EPSILON
+  const seedEpsilon = GEOMETRY_EPSILON
 
   const horizontalSpan = (["left", "right"] as const).reduce(
     (bounds, direction) =>
@@ -1745,12 +1763,13 @@ const buildIssues = ({
   const issues: PlacementIssue[] = []
 
   for (const component of components) {
-    const boardEdgeStatus = getBoardEdgeStatus(
+    const boardEdgeAssessment = getBoardEdgeAssessment(
       component.bounds,
       boardBounds,
       component.name,
       boardOutline,
     )
+    const boardEdgeStatus = boardEdgeAssessment?.status
     if (!boardEdgeStatus || boardEdgeStatus.status !== "outside") continue
 
     const moveDirection = getMoveDirectionForEdge(boardEdgeStatus.edge)
@@ -1761,7 +1780,9 @@ const buildIssues = ({
         clearance: -boardEdgeStatus.distance,
         severity: 220 + boardEdgeStatus.distance * 100,
         summary: `${component.name} is ${fmtMm(boardEdgeStatus.distance)} outside ${boardEdgeStatus.edge} edge`,
-        suggested_move: `move ${component.name} ${fmtMm(boardEdgeStatus.distance)} ${moveDirection} to clear ${boardEdgeStatus.edge} edge`,
+        suggested_move: boardEdgeAssessment.hasCardinalClearingMove
+          ? `move ${component.name} ${fmtMm(boardEdgeStatus.distance)} ${moveDirection} to clear ${boardEdgeStatus.edge} edge`
+          : undefined,
       }),
     )
   }

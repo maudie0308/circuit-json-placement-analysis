@@ -459,7 +459,7 @@ export const analyzeComponentPlacement = (
           }
 
     if (boardOutline && !isBoundsInsidePolygon(componentBounds, boardOutline)) {
-      const outsideStatus = getOutsidePolygonBoardEdgeStatus(
+      const { status: outsideStatus } = getOutsidePolygonBoardEdgeStatus(
         componentBounds,
         boardBounds,
         boardOutline,

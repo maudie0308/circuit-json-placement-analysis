@@ -296,6 +296,15 @@ const getScanlineIntervalsAtValue = (
  * band `[start, end] x [bandMin, bandMax]` (for `"x"`) or
  * `[bandMin, bandMax] x [start, end]` (for `"y"`) lies inside or on `outline`.
  */
+type SweepEdge = {
+  sa: number
+  sb: number
+  pa: number
+  pb: number
+  lo: number
+  hi: number
+}
+
 export const getValidIntervalsForAxisBand = (
   outline: readonly PcbPoint[],
   bandMin: number,
@@ -318,7 +327,26 @@ export const getValidIntervalsForAxisBand = (
   }
   const sortedSecondary = deduplicateSortedValues(criticalSecondaryValues)
 
+  // Sweep the band: only non-horizontal edges overlapping it can cross a slab,
+  // and the active set is maintained incrementally so a simple polygon costs
+  // O(V log V) per band instead of O(V^2).
+  const bandEdges: SweepEdge[] = []
+  for (let edgeIdx = 0; edgeIdx < outline.length; edgeIdx += 1) {
+    const a = outline[edgeIdx]!
+    const b = outline[(edgeIdx + 1) % outline.length]!
+    const sa = getSecondary(a)
+    const sb = getSecondary(b)
+    if (sa === sb) continue
+    const lo = Math.min(sa, sb)
+    const hi = Math.max(sa, sb)
+    if (hi <= bandMin || lo >= bandMax) continue
+    bandEdges.push({ sa, sb, pa: getPrimary(a), pb: getPrimary(b), lo, hi })
+  }
+  bandEdges.sort((a, b) => a.lo - b.lo)
+
   let runningIntervals: AxisInterval[] | null = null
+  let activeEdges: SweepEdge[] = []
+  let nextEdgeIdx = 0
 
   for (let i = 0; i + 1 < sortedSecondary.length; i += 1) {
     const s0 = sortedSecondary[i]!
@@ -326,23 +354,22 @@ export const getValidIntervalsForAxisBand = (
     if (s1 - s0 <= SLAB_EPSILON) continue
     const sMid = (s0 + s1) / 2
 
+    while (
+      nextEdgeIdx < bandEdges.length &&
+      bandEdges[nextEdgeIdx]!.lo < sMid
+    ) {
+      activeEdges.push(bandEdges[nextEdgeIdx]!)
+      nextEdgeIdx += 1
+    }
+    activeEdges = activeEdges.filter((edge) => edge.hi > sMid)
+
     const crossingEdges: Array<{
       p0: number
       pMid: number
       p1: number
     }> = []
 
-    for (let edgeIdx = 0; edgeIdx < outline.length; edgeIdx += 1) {
-      const a = outline[edgeIdx]!
-      const b = outline[(edgeIdx + 1) % outline.length]!
-      const sa = getSecondary(a)
-      const sb = getSecondary(b)
-      const aBelow = sa < sMid
-      const bBelow = sb < sMid
-      if (aBelow === bBelow) continue
-
-      const pa = getPrimary(a)
-      const pb = getPrimary(b)
+    for (const { sa, sb, pa, pb } of activeEdges) {
       const invDs = 1 / (sb - sa)
       crossingEdges.push({
         p0: pa + (s0 - sa) * invDs * (pb - pa),
@@ -523,19 +550,29 @@ const EDGE_TIE_ORDER: Record<ComponentBoardEdgeStatus["edge"], number> = {
   top: 3,
 }
 
+export type OutsidePolygonBoardEdgeAssessment = {
+  status: ComponentBoardEdgeStatus
+  /**
+   * True only when translating the component by `status.distance` away from
+   * `status.edge` (a single cardinal move) places it fully inside the outline.
+   */
+  hasCardinalClearingMove: boolean
+}
+
 /**
  * Compute board-edge status for a component that is known to extend outside
  * a non-rectangular board outline polygon. Prefers the shortest single-axis
- * cardinal translation that moves the entire component inside the polygon;
- * falls back cleanly when no single-axis move fits (e.g. diagonal corner or
- * oversized component).
+ * cardinal translation that moves the entire component inside the polygon.
+ * When no single-axis move fits (e.g. diagonal edge or oversized component),
+ * the status is still reported as outside but `hasCardinalClearingMove` is
+ * false so callers must not suggest a cardinal move.
  */
 export const getOutsidePolygonBoardEdgeStatus = (
   bounds: PlacementAreaBounds,
   boardBounds: PlacementAreaBounds,
   outline: readonly PcbPoint[],
   componentName: string,
-): ComponentBoardEdgeStatus => {
+): OutsidePolygonBoardEdgeAssessment => {
   const candidates: Array<{
     edge: ComponentBoardEdgeStatus["edge"]
     distance: number
@@ -592,13 +629,33 @@ export const getOutsidePolygonBoardEdgeStatus = (
   const bestCandidate = validCandidates[0]
   if (bestCandidate) {
     return {
-      component_name: componentName,
-      edge: bestCandidate.edge,
-      status: "outside",
-      distance: bestCandidate.distance,
+      status: {
+        component_name: componentName,
+        edge: bestCandidate.edge,
+        status: "outside",
+        distance: bestCandidate.distance,
+      },
+      hasCardinalClearingMove: true,
     }
   }
 
+  return {
+    status: getFallbackOutsidePolygonStatus(
+      bounds,
+      boardBounds,
+      outline,
+      componentName,
+    ),
+    hasCardinalClearingMove: false,
+  }
+}
+
+const getFallbackOutsidePolygonStatus = (
+  bounds: PlacementAreaBounds,
+  boardBounds: PlacementAreaBounds,
+  outline: readonly PcbPoint[],
+  componentName: string,
+): ComponentBoardEdgeStatus => {
   const bboxClearances = [
     { edge: "left" as const, clearance: bounds.min_x - boardBounds.min_x },
     { edge: "right" as const, clearance: boardBounds.max_x - bounds.max_x },
@@ -703,9 +760,21 @@ export const getOutsidePolygonBoardEdgeStatus = (
   }
 }
 
+/**
+ * Upper bound on outline-derived empty-space sample values per axis. Curved
+ * outlines (e.g. circles approximated by hundreds of vertices) would otherwise
+ * create a large Cartesian product of seeds.
+ */
+export const MAX_OUTLINE_SAMPLE_VALUES_PER_AXIS = 16
+
+/**
+ * Midpoints between consecutive distinct outline coordinates along `axis`,
+ * evenly down-sampled to at most `maxCount` values so seed count stays bounded.
+ */
 export const getOutlineSampleAxisValues = (
   outline: readonly PcbPoint[],
   axis: "x" | "y",
+  maxCount = MAX_OUTLINE_SAMPLE_VALUES_PER_AXIS,
 ): number[] => {
   const coords = deduplicateSortedValues(
     outline.map((point) => (axis === "x" ? point.x : point.y)),
@@ -714,5 +783,13 @@ export const getOutlineSampleAxisValues = (
   for (let i = 0; i + 1 < coords.length; i += 1) {
     midpoints.push((coords[i]! + coords[i + 1]!) / 2)
   }
-  return midpoints
+  if (maxCount <= 0) return []
+  if (midpoints.length <= maxCount) return midpoints
+
+  const sampled: number[] = []
+  const step = midpoints.length / maxCount
+  for (let i = 0; i < maxCount; i += 1) {
+    sampled.push(midpoints[Math.floor(i * step + step / 2)]!)
+  }
+  return sampled
 }
