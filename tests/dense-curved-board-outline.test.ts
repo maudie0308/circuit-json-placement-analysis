@@ -12,7 +12,7 @@ const circularOutline = Array.from({ length: CIRCLE_VERTEX_COUNT }, (_, i) => {
   }
 })
 
-test("dense curved outlines stay fast and keep empty spaces inside, and diagonal overhangs omit cardinal moves", () => {
+test("256-vertex 50mm circular outline stays fast and keeps empty spaces inside", () => {
   const startedAt = performance.now()
   const circleReport = analyzeAllPlacements([
     {
@@ -25,8 +25,8 @@ test("dense curved outlines stay fast and keep empty spaces inside, and diagonal
   ]).getReport()
   const elapsedMs = performance.now() - startedAt
 
-  // Generous bound; the unbounded sampler took ~25s for this board.
-  expect(elapsedMs).toBeLessThan(3000)
+  // Generous CI headroom; unbounded sampling previously took ~25s.
+  expect(elapsedMs).toBeLessThan(500)
   expect(circleReport.boardTopLayer?.boardArea).toBeGreaterThan(1960)
   expect(circleReport.boardTopLayer?.boardArea).toBeLessThan(1964)
   expect(circleReport.boardTopLayer?.largeEmptySpaces.length).toBeGreaterThan(0)
@@ -42,7 +42,81 @@ test("dense curved outlines stay fast and keep empty spaces inside, and diagonal
       )
     }
   }
+})
 
+test("notched [20,40]^2 board with 2mm occupied cross strips finds all four free quadrants", () => {
+  const report = analyzeAllPlacements([
+    {
+      type: "pcb_board",
+      center: { x: 30, y: 30 },
+      width: 20,
+      height: 20,
+      outline: [
+        { x: 20, y: 20 },
+        { x: 40, y: 20 },
+        { x: 40, y: 39 },
+        { x: 39, y: 39 },
+        { x: 39, y: 40 },
+        { x: 20, y: 40 },
+      ],
+    },
+    {
+      type: "source_component",
+      source_component_id: "source_h1",
+      name: "H1",
+      ftype: "simple_chip",
+    },
+    {
+      type: "pcb_component",
+      source_component_id: "source_h1",
+      pcb_component_id: "pcb_h1",
+      center: { x: 30, y: 30 },
+      width: 20,
+      height: 2,
+      layer: "top",
+    },
+    {
+      type: "pcb_courtyard_rect",
+      pcb_component_id: "pcb_h1",
+      center: { x: 30, y: 30 },
+      width: 20,
+      height: 2,
+      layer: "top",
+    },
+    {
+      type: "source_component",
+      source_component_id: "source_v1",
+      name: "V1",
+      ftype: "simple_chip",
+    },
+    {
+      type: "pcb_component",
+      source_component_id: "source_v1",
+      pcb_component_id: "pcb_v1",
+      center: { x: 30, y: 30 },
+      width: 2,
+      height: 20,
+      layer: "top",
+    },
+    {
+      type: "pcb_courtyard_rect",
+      pcb_component_id: "pcb_v1",
+      center: { x: 30, y: 30 },
+      width: 2,
+      height: 20,
+      layer: "top",
+    },
+  ]).getReport()
+
+  const spaces = report.boardTopLayer?.largeEmptySpaces ?? []
+  expect(spaces).toHaveLength(4)
+  const sortedAreas = spaces
+    .map((space) => Math.round(space.area))
+    .sort((a, b) => a - b)
+  expect(sortedAreas).toEqual([72, 81, 81, 81])
+})
+
+test("diagonal triangular board overhang omits non-clearing cardinal suggested_move", () => {
   // Triangle (0,0),(10,0),(0,10) with a 4x4 part centered at (7,7): no single
   // cardinal move fits it inside, so no cardinal move may be suggested.
   const triangleAnalysis = analyzeAllPlacements([

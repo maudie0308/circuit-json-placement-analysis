@@ -291,60 +291,132 @@ const getScanlineIntervalsAtValue = (
   return mergeIntervals(intervals)
 }
 
-/**
- * Exact intervals along `axis` (`"x"` or `"y"`) such that every point in the
- * band `[start, end] x [bandMin, bandMax]` (for `"x"`) or
- * `[bandMin, bandMax] x [start, end]` (for `"y"`) lies inside or on `outline`.
- */
 type SweepEdge = {
   sa: number
-  sb: number
   pa: number
-  pb: number
+  slope: number
   lo: number
   hi: number
 }
 
-export const getValidIntervalsForAxisBand = (
-  outline: readonly PcbPoint[],
-  bandMin: number,
-  bandMax: number,
-  axis: "x" | "y",
+type PolygonAxisSlab = {
+  s0: number
+  s1: number
+  edges: SweepEdge[]
+  fullIntervals: AxisInterval[]
+}
+
+type PolygonAxisSlabIndex = {
+  minS: number
+  maxS: number
+  slabs: PolygonAxisSlab[]
+}
+
+const polygonSlabIndexCache = new WeakMap<
+  readonly PcbPoint[],
+  { x?: PolygonAxisSlabIndex; y?: PolygonAxisSlabIndex }
+>()
+
+const computeSlabIntervals = (
+  activeEdges: readonly SweepEdge[],
+  s0: number,
+  s1: number,
 ): AxisInterval[] => {
+  if (activeEdges.length < 2) return []
+  const sMid = (s0 + s1) / 2
+
+  if (activeEdges.length === 2) {
+    const e0 = activeEdges[0]!
+    const e1 = activeEdges[1]!
+    const e0p0 = e0.pa + (s0 - e0.sa) * e0.slope
+    const e0p1 = e0.pa + (s1 - e0.sa) * e0.slope
+    const e1p0 = e1.pa + (s0 - e1.sa) * e1.slope
+    const e1p1 = e1.pa + (s1 - e1.sa) * e1.slope
+    const e0Mid = (e0p0 + e0p1) / 2
+    const e1Mid = (e1p0 + e1p1) / 2
+    const leftP0 = e0Mid <= e1Mid ? e0p0 : e1p0
+    const leftP1 = e0Mid <= e1Mid ? e0p1 : e1p1
+    const rightP0 = e0Mid <= e1Mid ? e1p0 : e0p0
+    const rightP1 = e0Mid <= e1Mid ? e1p1 : e0p1
+    const start = Math.max(leftP0, leftP1)
+    const end = Math.min(rightP0, rightP1)
+    if (end >= start - GEOMETRY_EPSILON) {
+      return [{ start: Math.min(start, end), end: Math.max(start, end) }]
+    }
+    return []
+  }
+
+  const crossingEdges: Array<{
+    p0: number
+    pMid: number
+    p1: number
+  }> = []
+
+  for (const { sa, pa, slope } of activeEdges) {
+    crossingEdges.push({
+      p0: pa + (s0 - sa) * slope,
+      pMid: pa + (sMid - sa) * slope,
+      p1: pa + (s1 - sa) * slope,
+    })
+  }
+
+  crossingEdges.sort((a, b) =>
+    a.pMid !== b.pMid ? a.pMid - b.pMid : a.p0 + a.p1 - (b.p0 + b.p1),
+  )
+
+  const slabIntervals: AxisInterval[] = []
+  for (let edgeIdx = 0; edgeIdx + 1 < crossingEdges.length; edgeIdx += 2) {
+    const leftEdge = crossingEdges[edgeIdx]!
+    const rightEdge = crossingEdges[edgeIdx + 1]!
+    const start = Math.max(leftEdge.p0, leftEdge.p1)
+    const end = Math.min(rightEdge.p0, rightEdge.p1)
+    if (end >= start - GEOMETRY_EPSILON) {
+      slabIntervals.push({
+        start: Math.min(start, end),
+        end: Math.max(start, end),
+      })
+    }
+  }
+
+  return mergeIntervals(slabIntervals)
+}
+
+const buildPolygonAxisSlabIndex = (
+  outline: readonly PcbPoint[],
+  axis: "x" | "y",
+): PolygonAxisSlabIndex => {
   const getPrimary = (point: PcbPoint) => (axis === "x" ? point.x : point.y)
   const getSecondary = (point: PcbPoint) => (axis === "x" ? point.y : point.x)
 
-  if (bandMax - bandMin <= SLAB_EPSILON) {
-    return getScanlineIntervalsAtValue(outline, (bandMin + bandMax) / 2, axis)
-  }
-
-  const criticalSecondaryValues: number[] = [bandMin, bandMax]
-  for (const point of outline) {
-    const s = getSecondary(point)
-    if (s > bandMin + SLAB_EPSILON && s < bandMax - SLAB_EPSILON) {
-      criticalSecondaryValues.push(s)
+  const sortedSecondary = deduplicateSortedValues(outline.map(getSecondary))
+  if (sortedSecondary.length < 2) {
+    return {
+      minS: sortedSecondary[0] ?? 0,
+      maxS: sortedSecondary[0] ?? 0,
+      slabs: [],
     }
   }
-  const sortedSecondary = deduplicateSortedValues(criticalSecondaryValues)
 
-  // Sweep the band: only non-horizontal edges overlapping it can cross a slab,
-  // and the active set is maintained incrementally so a simple polygon costs
-  // O(V log V) per band instead of O(V^2).
-  const bandEdges: SweepEdge[] = []
+  const allEdges: SweepEdge[] = []
   for (let edgeIdx = 0; edgeIdx < outline.length; edgeIdx += 1) {
     const a = outline[edgeIdx]!
     const b = outline[(edgeIdx + 1) % outline.length]!
     const sa = getSecondary(a)
     const sb = getSecondary(b)
-    if (sa === sb) continue
-    const lo = Math.min(sa, sb)
-    const hi = Math.max(sa, sb)
-    if (hi <= bandMin || lo >= bandMax) continue
-    bandEdges.push({ sa, sb, pa: getPrimary(a), pb: getPrimary(b), lo, hi })
+    if (Math.abs(sb - sa) <= SLAB_EPSILON) continue
+    const pa = getPrimary(a)
+    const pb = getPrimary(b)
+    allEdges.push({
+      sa,
+      pa,
+      slope: (pb - pa) / (sb - sa),
+      lo: Math.min(sa, sb),
+      hi: Math.max(sa, sb),
+    })
   }
-  bandEdges.sort((a, b) => a.lo - b.lo)
+  allEdges.sort((a, b) => a.lo - b.lo)
 
-  let runningIntervals: AxisInterval[] | null = null
+  const slabs: PolygonAxisSlab[] = []
   let activeEdges: SweepEdge[] = []
   let nextEdgeIdx = 0
 
@@ -354,59 +426,144 @@ export const getValidIntervalsForAxisBand = (
     if (s1 - s0 <= SLAB_EPSILON) continue
     const sMid = (s0 + s1) / 2
 
-    while (
-      nextEdgeIdx < bandEdges.length &&
-      bandEdges[nextEdgeIdx]!.lo < sMid
-    ) {
-      activeEdges.push(bandEdges[nextEdgeIdx]!)
+    while (nextEdgeIdx < allEdges.length && allEdges[nextEdgeIdx]!.lo < sMid) {
+      activeEdges.push(allEdges[nextEdgeIdx]!)
       nextEdgeIdx += 1
     }
     activeEdges = activeEdges.filter((edge) => edge.hi > sMid)
 
-    const crossingEdges: Array<{
-      p0: number
-      pMid: number
-      p1: number
-    }> = []
+    const slabEdges = [...activeEdges]
+    slabs.push({
+      s0,
+      s1,
+      edges: slabEdges,
+      fullIntervals: computeSlabIntervals(slabEdges, s0, s1),
+    })
+  }
 
-    for (const { sa, sb, pa, pb } of activeEdges) {
-      const invDs = 1 / (sb - sa)
-      crossingEdges.push({
-        p0: pa + (s0 - sa) * invDs * (pb - pa),
-        pMid: pa + (sMid - sa) * invDs * (pb - pa),
-        p1: pa + (s1 - sa) * invDs * (pb - pa),
-      })
+  return {
+    minS: sortedSecondary[0]!,
+    maxS: sortedSecondary[sortedSecondary.length - 1]!,
+    slabs,
+  }
+}
+
+const getPolygonAxisSlabIndex = (
+  outline: readonly PcbPoint[],
+  axis: "x" | "y",
+): PolygonAxisSlabIndex => {
+  let cached = polygonSlabIndexCache.get(outline)
+  if (!cached) {
+    cached = {}
+    polygonSlabIndexCache.set(outline, cached)
+  }
+  if (!cached[axis]) {
+    cached[axis] = buildPolygonAxisSlabIndex(outline, axis)
+  }
+  return cached[axis]!
+}
+
+const findFirstSlabIndex = (
+  slabs: readonly PolygonAxisSlab[],
+  bandMin: number,
+): number => {
+  let low = 0
+  let high = slabs.length
+  const threshold = bandMin + SLAB_EPSILON
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (slabs[mid]!.s1 <= threshold) {
+      low = mid + 1
+    } else {
+      high = mid
     }
+  }
+  return low
+}
 
-    crossingEdges.sort((a, b) =>
-      a.pMid !== b.pMid ? a.pMid - b.pMid : a.p0 + a.p1 - (b.p0 + b.p1),
-    )
+/**
+ * Exact intervals along `axis` (`"x"` or `"y"`) such that every point in the
+ * band `[start, end] x [bandMin, bandMax]` (for `"x"`) or
+ * `[bandMin, bandMax] x [start, end]` (for `"y"`) lies inside or on `outline`.
+ *
+ * Precomputes elementary vertex-delimited slabs per outline in O(V log V) and
+ * caches them via a WeakMap so repeated expansion queries reuse precomputed
+ * full-slab intervals and only interpolate partial boundary slabs.
+ */
+export const getValidIntervalsForAxisBand = (
+  outline: readonly PcbPoint[],
+  bandMin: number,
+  bandMax: number,
+  axis: "x" | "y",
+): AxisInterval[] => {
+  if (bandMax - bandMin <= SLAB_EPSILON) {
+    return getScanlineIntervalsAtValue(outline, (bandMin + bandMax) / 2, axis)
+  }
 
-    const slabIntervals: AxisInterval[] = []
-    for (let edgeIdx = 0; edgeIdx + 1 < crossingEdges.length; edgeIdx += 2) {
-      const leftEdge = crossingEdges[edgeIdx]!
-      const rightEdge = crossingEdges[edgeIdx + 1]!
-      const start = Math.max(leftEdge.p0, leftEdge.p1)
-      const end = Math.min(rightEdge.p0, rightEdge.p1)
-      if (end >= start - GEOMETRY_EPSILON) {
-        slabIntervals.push({
-          start: Math.min(start, end),
-          end: Math.max(start, end),
-        })
+  const index = getPolygonAxisSlabIndex(outline, axis)
+  const { slabs } = index
+  if (slabs.length === 0) return []
+  if (
+    bandMin < index.minS - SLAB_EPSILON ||
+    bandMax > index.maxS + SLAB_EPSILON
+  ) {
+    return []
+  }
+
+  let runningIntervals: AxisInterval[] | null = null
+  let singleStart = Number.NEGATIVE_INFINITY
+  let singleEnd = Number.POSITIVE_INFINITY
+  let isSingle = false
+
+  for (let i = findFirstSlabIndex(slabs, bandMin); i < slabs.length; i += 1) {
+    const slab = slabs[i]!
+    if (slab.s0 >= bandMax - SLAB_EPSILON) break
+
+    const sub0 = bandMin > slab.s0 ? bandMin : slab.s0
+    const sub1 = bandMax < slab.s1 ? bandMax : slab.s1
+    if (sub1 - sub0 <= SLAB_EPSILON) continue
+
+    const isFullSlab =
+      sub0 <= slab.s0 + SLAB_EPSILON && sub1 >= slab.s1 - SLAB_EPSILON
+    const slabIntervals = isFullSlab
+      ? slab.fullIntervals
+      : computeSlabIntervals(slab.edges, sub0, sub1)
+
+    if (slabIntervals.length === 0) return []
+
+    if (runningIntervals === null && !isSingle) {
+      if (slabIntervals.length === 1) {
+        singleStart = slabIntervals[0]!.start
+        singleEnd = slabIntervals[0]!.end
+        isSingle = true
+      } else {
+        runningIntervals = slabIntervals.map((iv) => ({ ...iv }))
       }
+      continue
     }
 
-    const mergedSlab = mergeIntervals(slabIntervals)
-    if (mergedSlab.length === 0) return []
+    if (isSingle && slabIntervals.length === 1) {
+      const iv = slabIntervals[0]!
+      const nextStart = singleStart > iv.start ? singleStart : iv.start
+      const nextEnd = singleEnd < iv.end ? singleEnd : iv.end
+      if (nextEnd < nextStart - GEOMETRY_EPSILON) return []
+      singleStart = nextStart < nextEnd ? nextStart : nextEnd
+      singleEnd = nextStart > nextEnd ? nextStart : nextEnd
+      continue
+    }
 
-    runningIntervals =
-      runningIntervals === null
-        ? mergedSlab
-        : intersectIntervalLists(runningIntervals, mergedSlab)
+    if (isSingle) {
+      runningIntervals = [{ start: singleStart, end: singleEnd }]
+      isSingle = false
+    }
 
+    runningIntervals = intersectIntervalLists(runningIntervals!, slabIntervals)
     if (runningIntervals.length === 0) return []
   }
 
+  if (isSingle) {
+    return [{ start: singleStart, end: singleEnd }]
+  }
   return runningIntervals ?? []
 }
 
